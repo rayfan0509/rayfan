@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """First-time Telegram login for tg-brief. Run interactively in Terminal.
 Asks for api_id/api_hash/phone/code on the Mac itself; stores config 600.
-Then lists group dialogs so Ray can pick which to monitor."""
+Then lists group dialogs so you can pick which to monitor."""
 import asyncio, getpass, json, os, sys
 from telethon import TelegramClient
 
