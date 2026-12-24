@@ -78,3 +78,14 @@ the public EqN feed, appends each story to `inbox.jsonl` in
 `EQN_WS_DIR` (default: current directory), with optional coin/keyword
 filtering via `config.json`, heartbeat watchdog and exponential-backoff
 reconnect.
+
+## perler-chart/
+
+`perler_chart.py` — turn any image into a perler-bead chart labeled with
+MARD color codes: downsample to a bead grid, quantize to a MARD palette
+subset, render coordinates, per-cell codes, and a legend with bead
+counts. Requires Pillow.
+
+```bash
+python3 perler_chart.py input.png -o chart.png --width 40 --max-colors 8
+```
