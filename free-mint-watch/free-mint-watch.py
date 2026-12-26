@@ -189,12 +189,12 @@ def main():
     args = ap.parse_args()
     dry = args.dry_run or os.environ.get("FREE_MINT_WATCH_DRY_RUN") == "1"
     check_only = args.check_only
-    if dry or check_only:
-        return poll(args, dry, check_only)
-
-    # Serialize the entire read/decide/write cycle, including non-fire updates.
-    state_dir = os.path.dirname(os.path.abspath(args.state))
     try:
+        if dry or check_only:
+            return poll(args, dry, check_only)
+
+        # Serialize the entire read/decide/write cycle, including non-fire updates.
+        state_dir = os.path.dirname(os.path.abspath(args.state))
         os.makedirs(state_dir, exist_ok=True)
         with open(os.path.join(state_dir, "free-mint-watch.lock"), "a") as lock:
             try:

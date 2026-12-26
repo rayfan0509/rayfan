@@ -63,9 +63,9 @@ class WatchTests(unittest.TestCase):
         self.watch.subprocess = Mock()
         self.watch.subprocess.run.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    def run_poll(self):
+    def run_poll(self, *flags):
         config = ROOT / "free-mint-watch/watchlist.example.json"
-        argv = ["watch", "--config", str(config), "--state", "state.json"]
+        argv = ["watch", "--config", str(config), "--state", "state.json", *flags]
         with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output:
             rc = self.watch.main()
         return rc, json.loads(output.getvalue())["reason"]
@@ -89,6 +89,14 @@ class WatchTests(unittest.TestCase):
             os.close(self.child_fd)
         self.assertEqual(self.run_poll(), (0, "no-active-projects"))
         self.watch.subprocess.run.assert_called_once()
+
+    @patch.dict(os.environ, FREE_MINT_WATCH_DRY_RUN="0")
+    def test_read_only_state_errors(self):
+        Path("state.json").write_text("{")
+        for flag in ("--dry-run", "--check-only"):
+            self.assertEqual(self.run_poll(flag), (1, "io-error"))
+        self.assertFalse(Path("free-mint-watch.lock").exists())
+        self.watch.subprocess.run.assert_not_called()
 
     @patch.dict(os.environ, FREE_MINT_WATCH_DRY_RUN="0")
     def test_state_write_failure(self):
