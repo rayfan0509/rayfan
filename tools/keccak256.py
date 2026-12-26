@@ -21,7 +21,10 @@ def _rol(x, n):
 def keccak256(data: bytes) -> bytes:
     st = [0] * 25
     rate = 136
-    msg = data + b'\x01' + b'\x00' * ((rate - (len(data) + 2) % rate) % rate) + b'\x80'
+    msg = bytearray(data)
+    msg.append(0x01)
+    msg.extend(bytes(-len(msg) % rate))
+    msg[-1] |= 0x80  # Both padding bits share the last byte if only one remains.
     for off in range(0, len(msg), rate):
         blk = msg[off:off + rate]
         for i in range(len(blk) // 8):

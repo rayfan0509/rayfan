@@ -66,8 +66,6 @@ function connect() {
     if (!matchFilter(m)) return;
     const key = `${m.timestamp}:${m.news_title}`;
     if (seen.has(key)) return;
-    seen.add(key);
-    if (seen.size > 5000) seen.clear();
     const rec = { received_at: new Date().toISOString(), ...m };
     try {
       appendFileSync(INBOX, JSON.stringify(rec) + "\n");
@@ -75,6 +73,8 @@ function connect() {
       log(`inbox write failed: ${e.message}`);
       return;
     }
+    seen.add(key);
+    if (seen.size > 5000) seen.delete(seen.values().next().value);
     log(`STORY ${m.timestamp} ${m.source_name || ""} ${String(m.news_title).slice(0, 120)}`);
   };
   ws.onerror = () => log("ws error");

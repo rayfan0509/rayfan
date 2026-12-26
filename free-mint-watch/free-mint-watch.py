@@ -33,6 +33,7 @@ Safety rules:
     rehearses the claim tool with --dry-run (no execution).
 """
 import argparse
+import fcntl
 import json
 import os
 import subprocess
@@ -41,6 +42,9 @@ import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+from rpc_batch import ordered_results
+
 CONFIG_DEFAULT = os.environ.get(
     "FREE_MINT_WATCHLIST", os.path.join(HERE, "watchlist.json"))
 STATE_DEFAULT = os.environ.get(
@@ -57,7 +61,6 @@ PUBLIC_URLS = [
 ]
 RPC_TIMEOUT = 10
 FIRE_TIMEOUT = 240
-LOCK_STALE_SECS = 900
 MAX_SETUP_FAILURES = 3
 
 def enc_addr(a):
@@ -100,10 +103,9 @@ def rpc_batch(calls):
             )
             with urllib.request.build_opener().open(req, timeout=RPC_TIMEOUT) as resp:
                 data = json.loads(resp.read().decode())
-            if isinstance(data, list) and any(
-                isinstance(r, dict) and "result" in r for r in data
-            ):
-                return data
+            ordered = ordered_results(data, len(calls))
+            if ordered is not None:
+                return ordered
         except Exception as exc:
             hlog("rpc endpoint failed", {"url": url, "error": str(exc)[:120]})
     return None
@@ -187,6 +189,29 @@ def main():
     args = ap.parse_args()
     dry = args.dry_run or os.environ.get("FREE_MINT_WATCH_DRY_RUN") == "1"
     check_only = args.check_only
+    try:
+        if dry or check_only:
+            return poll(args, dry, check_only)
+
+        # Serialize the entire read/decide/write cycle, including non-fire updates.
+        state_dir = os.path.dirname(os.path.abspath(args.state))
+        os.makedirs(state_dir, exist_ok=True)
+        with open(os.path.join(state_dir, "free-mint-watch.lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(json.dumps({"decision": "silent", "reason": "fire-in-progress",
+                                  "payload": {}, "disable": False}))
+                return 0
+            return poll(args, dry, check_only, lock.fileno())
+    except OSError as exc:
+        hlog("poll I/O failed", {"error": str(exc)[:120]})
+        print(json.dumps({"decision": "wake", "reason": "io-error",
+                          "payload": {}, "disable": False}))
+        return 1
+
+
+def poll(args, dry, check_only, lock_fd=None):
     dry_rehearsal = None
 
     def decide(decision, reason, payload=None, disable=False):
@@ -197,6 +222,8 @@ def main():
                           "payload": merged, "disable": disable}))
         return 0
 
+    WALLETS.clear()
+    WALLET_DIRS.clear()
     config = load_json(args.config, {})
     projects = config.get("projects", []) if isinstance(config, dict) else []
     for w in (config.get("wallets", []) if isinstance(config, dict) else []):
@@ -206,22 +233,24 @@ def main():
                 WALLET_DIRS[w["label"]] = w["baw_dir"]
     if not WALLETS:
         return decide("silent", "no-wallets-configured", {})
-    state = load_json(args.state, {})
-    if not isinstance(state, dict):
+    try:
+        with open(args.state) as f:
+            state = json.load(f)
+    except FileNotFoundError:
         state = {}
+    except ValueError as exc:
+        raise OSError("invalid state JSON") from exc
+    if not isinstance(state, dict):
+        raise OSError("invalid state")
     pstate = state.get("projects", {})
     if not isinstance(pstate, dict):
-        pstate = {}
+        raise OSError("invalid project state")
 
     def save_state():
         if dry or check_only:
             return
         state["projects"] = pstate
-        try:
-            os.makedirs(os.path.dirname(args.state), exist_ok=True)
-            save_json_atomic(args.state, state)
-        except Exception as exc:
-            hlog("state write failed", {"error": str(exc)[:120]})
+        save_json_atomic(args.state, state)
 
     active = []
     for p in projects:
@@ -329,93 +358,64 @@ def main():
                           {"project": pid, "name": p.get("name", pid),
                            "freeMinted": free, "cap": cap,
                            "probe_baw": probe, "rehearsal": rehearsal})
-        # Live fire, guarded by a lock so concurrent polls never double-fire.
-        lockdir = os.path.join(os.path.dirname(args.state),
-                               "free-mint-watch.firing.lock")
+        os.makedirs(LOG_DIR, exist_ok=True)
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        logpath = os.path.join(LOG_DIR, "%s-fire-%s.log" % (pid, ts))
+        hlog("firing claim tool", {"project": pid, "log": logpath})
         try:
-            os.mkdir(lockdir)
-            with open(os.path.join(lockdir, "project"), "w") as f:
-                f.write(pid)
-        except FileExistsError:
-            try:
-                age = time.time() - os.path.getmtime(lockdir)
-            except Exception:
-                age = 0
-            if age < LOCK_STALE_SECS:
-                hlog("fire already in progress, skipping", {"project": pid})
-                return decide("silent", "fire-in-progress", {"project": pid})
-            hlog("breaking stale fire lock", {"age": int(age)})
-            try:
-                import shutil
-                shutil.rmtree(lockdir)
-                os.mkdir(lockdir)
-            except Exception as exc:
-                hlog("could not break stale lock", {"error": str(exc)[:120]})
-                return decide("silent", "lock-error", {"project": pid})
-        try:
-            os.makedirs(LOG_DIR, exist_ok=True)
-            ts = time.strftime("%Y%m%d-%H%M%S")
-            logpath = os.path.join(LOG_DIR, "%s-fire-%s.log" % (pid, ts))
-            hlog("firing claim tool", {"project": pid, "log": logpath})
-            try:
-                r = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=FIRE_TIMEOUT,
-                    env=dict(os.environ))
-                rc, out = r.returncode, r.stdout + r.stderr
-            except subprocess.TimeoutExpired as exc:
-                rc, out = None, "TIMEOUT after %ds: %s" % (
-                    FIRE_TIMEOUT, (exc.stdout or b"").decode("utf-8", "replace")[-500:] if isinstance(exc.stdout, bytes) else str(exc.stdout or "")[-500:])
-            except Exception as exc:
-                rc, out = None, "SPAWN FAILED: " + str(exc)[:300]
-            with open(logpath, "w") as f:
-                f.write("cmd: %s\nrc: %s\n" % (" ".join(cmd), rc))
-                f.write(out)
-            tail = out[-800:]
-            if rc == 0:
-                pstate[pid] = {"status": "done", "reason": "fired",
-                               "freeMinted": free, "cap": cap, "log": logpath}
-                save_state()
-                return decide("wake", "fired",
-                              {"project": pid, "name": p.get("name", pid),
-                               "freeMinted": free, "cap": cap, "log": logpath,
-                               "tail": tail})
-            if rc == 2:
-                pstate[pid] = {"status": "done", "reason": "gate-blocked",
-                               "freeMinted": free, "cap": cap, "log": logpath}
-                save_state()
-                return decide("wake", "gate-blocked",
-                              {"project": pid, "name": p.get("name", pid),
-                               "freeMinted": free, "cap": cap, "log": logpath,
-                               "tail": tail})
-            if rc == 3:
-                pstate[pid] = {"status": "done", "reason": "partial",
-                               "freeMinted": free, "cap": cap, "log": logpath}
-                save_state()
-                return decide("wake", "partial",
-                              {"project": pid, "name": p.get("name", pid),
-                               "freeMinted": free, "cap": cap, "log": logpath,
-                               "tail": tail})
-            fails = int(pstate.get(pid, {}).get("setup_failures", 0)) + 1
-            pstate[pid] = {"status": "active", "setup_failures": fails,
+            r = subprocess.run(
+                # Keep the lock alive if the watcher dies before its child.
+                cmd, pass_fds=(lock_fd,), capture_output=True, text=True, timeout=FIRE_TIMEOUT,
+                env=dict(os.environ))
+            rc, out = r.returncode, r.stdout + r.stderr
+        except subprocess.TimeoutExpired as exc:
+            rc, out = None, "TIMEOUT after %ds: %s" % (
+                FIRE_TIMEOUT, (exc.stdout or b"").decode("utf-8", "replace")[-500:] if isinstance(exc.stdout, bytes) else str(exc.stdout or "")[-500:])
+        except Exception as exc:
+            rc, out = None, "SPAWN FAILED: " + str(exc)[:300]
+        with open(logpath, "w") as f:
+            f.write("cmd: %s\nrc: %s\n" % (" ".join(cmd), rc))
+            f.write(out)
+        tail = out[-800:]
+        if rc == 0:
+            pstate[pid] = {"status": "done", "reason": "fired",
                            "freeMinted": free, "cap": cap, "log": logpath}
             save_state()
-            if fails >= MAX_SETUP_FAILURES:
-                pstate[pid]["status"] = "done"
-                pstate[pid]["reason"] = "setup-failed"
-                save_state()
-                return decide("wake", "setup-failed",
-                              {"project": pid, "name": p.get("name", pid),
-                               "failures": fails, "log": logpath, "tail": tail})
-            hlog("fire setup failure, will retry next poll",
-                 {"project": pid, "failures": fails, "rc": rc})
-            return decide("silent", "fire-retry-later",
-                          {"project": pid, "failures": fails})
-        finally:
-            try:
-                import shutil
-                shutil.rmtree(lockdir, ignore_errors=True)
-            except Exception:
-                pass
+            return decide("wake", "fired",
+                          {"project": pid, "name": p.get("name", pid),
+                           "freeMinted": free, "cap": cap, "log": logpath,
+                           "tail": tail})
+        if rc == 2:
+            pstate[pid] = {"status": "done", "reason": "gate-blocked",
+                           "freeMinted": free, "cap": cap, "log": logpath}
+            save_state()
+            return decide("wake", "gate-blocked",
+                          {"project": pid, "name": p.get("name", pid),
+                           "freeMinted": free, "cap": cap, "log": logpath,
+                           "tail": tail})
+        if rc == 3:
+            pstate[pid] = {"status": "done", "reason": "partial",
+                           "freeMinted": free, "cap": cap, "log": logpath}
+            save_state()
+            return decide("wake", "partial",
+                          {"project": pid, "name": p.get("name", pid),
+                           "freeMinted": free, "cap": cap, "log": logpath,
+                           "tail": tail})
+        fails = int(pstate.get(pid, {}).get("setup_failures", 0)) + 1
+        pstate[pid] = {"status": "active", "setup_failures": fails,
+                       "freeMinted": free, "cap": cap, "log": logpath}
+        save_state()
+        if fails >= MAX_SETUP_FAILURES:
+            pstate[pid]["status"] = "done"
+            pstate[pid]["reason"] = "setup-failed"
+            save_state()
+            return decide("wake", "setup-failed",
+                          {"project": pid, "name": p.get("name", pid),
+                           "failures": fails, "log": logpath, "tail": tail})
+        hlog("fire setup failure, will retry next poll",
+             {"project": pid, "failures": fails, "rc": rc})
+        return decide("silent", "fire-retry-later",
+                      {"project": pid, "failures": fails})
 
     return decide("silent", "not-started",
                   {"projects": [p["id"] for p in active]})

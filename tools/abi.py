@@ -18,6 +18,7 @@ Example:
         ("uint256", 1000000000000000),
     ])
 """
+import re
 import sys
 import os
 
@@ -89,7 +90,10 @@ def encode(params):
 
 
 def build_calldata(sig, params):
-    sel = keccak_selector(sig)
+    # Expand type aliases only inside the argument list, preserving the name.
+    name, opening, types = sig.partition("(")
+    canonical = name + opening + re.sub(r"\buint\b", "uint256", types)
+    sel = keccak_selector(canonical)
     if len(sel) != 8:
         raise ValueError("bad selector for %r: %r" % (sig, sel))
     return "0x" + sel + encode(params)
