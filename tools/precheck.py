@@ -285,6 +285,8 @@ def main():
                 vmeta.append(v)
             if vcalls:
                 res = rpc_batch(vcalls)
+                if len(res) != len(vcalls):
+                    sys.exit("incomplete RPC batch; cannot determine project views")
                 for v, r in zip(vmeta, res):
                     raw = r.get("result") if isinstance(r, dict) else None
                     if v["kind"] == "int":

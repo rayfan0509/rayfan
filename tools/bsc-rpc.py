@@ -11,6 +11,7 @@ Usage:
   bsc-rpc.py <method> [params-json]
   bsc-rpc.py batch '<calls-json>'
 Stdout carries the JSON-RPC response JSON. The serving tier goes to stderr.
+Helpers must return one reply per call with integer IDs 1..N.
 calls-json is an array of {method, params} objects sent as ONE request.
 Testing only: BSC_RPC_SKIP_TIERS="helper1,public" (comma list of tier
 names) skips tiers so each leg can be proven separately.
@@ -22,6 +23,8 @@ import sys
 import urllib.request
 
 import shlex
+
+from rpc_batch import ordered_results
 
 HELPERS = [
     ("helper%d" % (i + 1), shlex.split(cmd))
@@ -70,19 +73,11 @@ def main_batch(calls_json):
                 cmd + ["batch", json.dumps(calls)], capture_output=True, text=True, timeout=30
             )
             data = json.loads(out.stdout)
-            if isinstance(data, list):
-                # A list with NO successful result at all is a tier failure,
-                # not a usable answer: the node errored every call. Returning
-                # it as success disguises node errors as contract reverts.
-                # Fail over to the next tier instead; only a list with at
-                # least one real result counts as success (a mixed list is
-                # legitimate: some calls may genuinely revert).
-                if any(isinstance(r, dict) and "result" in r for r in data):
-                    print(json.dumps(data))
-                    print("tier=%s" % name, file=sys.stderr)
-                    return 0
-                errors[name] = data
-                continue
+            ordered = ordered_results(data, len(calls))
+            if ordered is not None:
+                print(json.dumps(ordered))
+                print("tier=%s" % name, file=sys.stderr)
+                return 0
             errors[name] = data
         except Exception as exc:
             errors[name] = str(exc)[:200]
@@ -98,9 +93,9 @@ def main_batch(calls_json):
                 )
                 with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as resp:
                     data = json.loads(resp.read().decode())
-                if isinstance(data, list) and any(
-                        isinstance(r, dict) and "result" in r for r in data):
-                    print(json.dumps(data))
+                ordered = ordered_results(data, len(calls))
+                if ordered is not None:
+                    print(json.dumps(ordered))
                     print("tier=public", file=sys.stderr)
                     return 0
                 errors["public:" + url] = data

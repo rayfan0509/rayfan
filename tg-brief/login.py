@@ -9,6 +9,7 @@ BASE = os.path.expanduser("~/tg-brief")
 CFG = os.path.join(BASE, "config.json")
 
 async def main():
+    os.makedirs(BASE, mode=0o700, exist_ok=True)
     if os.path.exists(CFG):
         cfg = json.load(open(CFG))
     else:
@@ -34,7 +35,9 @@ async def main():
         print(f"{i:3d} | {kind} | {d.name} | {d.id}")
     with open(os.path.join(BASE, "dialogs.json"), "w") as f:
         json.dump([{"id": d.id, "name": d.name, "is_group": bool(d.is_group)} for d in dialogs], f, ensure_ascii=False)
-    print("\n列表已存 dialogs.json。把要监控的编号填进 config.json 的 groups 即可。")
+    print("列表已存 dialogs.json。请在 config.json 的 groups 中使用实际群 ID（最后一列）。")
+    if dialogs:
+        print("配置示例", json.dumps({"groups": [{"id": dialogs[0].id}]}))
     await client.disconnect()
 
 if __name__ == "__main__":
