@@ -203,7 +203,7 @@ def main():
                 print(json.dumps({"decision": "silent", "reason": "fire-in-progress",
                                   "payload": {}, "disable": False}))
                 return 0
-            return poll(args, dry, check_only)
+            return poll(args, dry, check_only, lock.fileno())
     except OSError as exc:
         hlog("poll I/O failed", {"error": str(exc)[:120]})
         print(json.dumps({"decision": "wake", "reason": "io-error",
@@ -211,7 +211,7 @@ def main():
         return 1
 
 
-def poll(args, dry, check_only):
+def poll(args, dry, check_only, lock_fd=None):
     dry_rehearsal = None
 
     def decide(decision, reason, payload=None, disable=False):
@@ -364,7 +364,8 @@ def poll(args, dry, check_only):
         hlog("firing claim tool", {"project": pid, "log": logpath})
         try:
             r = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=FIRE_TIMEOUT,
+                # Keep the lock alive if the watcher dies before its child.
+                cmd, pass_fds=(lock_fd,), capture_output=True, text=True, timeout=FIRE_TIMEOUT,
                 env=dict(os.environ))
             rc, out = r.returncode, r.stdout + r.stderr
         except subprocess.TimeoutExpired as exc:

@@ -76,7 +76,17 @@ class WatchTests(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertEqual(self.run_poll(), (0, "fire-in-progress"))
             self.watch.rpc_batch.assert_not_called()
+        # Model a child that outlives the parent by keeping its inherited fd.
+        def claim(*args, pass_fds, **kwargs):
+            self.child_fd = os.dup(pass_fds[0])
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        self.watch.subprocess.run.side_effect = claim
         self.assertEqual(self.run_poll(), (0, "fired"))
+        try:
+            self.assertEqual(self.run_poll(), (0, "fire-in-progress"))
+        finally:
+            os.close(self.child_fd)
         self.assertEqual(self.run_poll(), (0, "no-active-projects"))
         self.watch.subprocess.run.assert_called_once()
 
